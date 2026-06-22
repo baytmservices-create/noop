@@ -17,6 +17,26 @@ enum AppleHealthImport {
         let result = try ImportCoordinator().importAppleHealth(from: url, retainRawSamples: false)
         let daily = AppleHealthAggregator.aggregate(result)
 
+        // Workouts.
+        let workouts = result.workouts.map { w in
+            WorkoutRow(startTs: Int(w.start.timeIntervalSince1970),
+                       endTs: Int(w.end.timeIntervalSince1970),
+                       sport: w.activityType, source: WorkoutSource.appleHealthSource,
+                       durationS: w.durationS, energyKcal: w.energyKcal,
+                       avgHr: nil, maxHr: nil, strain: nil,
+                       distanceM: w.distanceM, zonesJSON: nil, notes: nil)
+        }
+
+        try await persist(daily: daily, workouts: workouts, into: store, deviceId: deviceId)
+        return result.summary
+    }
+
+    /// Persist per-day Apple aggregates (+ optional workouts) under `deviceId` (normally
+    /// `Repository.appleHealthSource` == "apple-health"). Shared by the export-`.zip` importer above
+    /// and the HealthKit-free Shortcut importer (`ShortcutHealthImport`). Upserts are keyed by
+    /// `(deviceId, day)`, so calling this repeatedly with overlapping days is idempotent.
+    static func persist(daily: [AppleDailyAggregate], workouts: [WorkoutRow],
+                        into store: WhoopStore, deviceId: String) async throws {
         // Apple-specific daily aggregates (steps/energy/vo2/hr/weight).
         let appleRows = daily.map { d in
             AppleDaily(day: d.day,
@@ -41,22 +61,13 @@ enum AppleHealthImport {
         }
         try await store.upsertDailyMetrics(dm, deviceId: deviceId)
 
-        // Everything, generically, for the metric explorer.
+        // Everything, generically, for the metric explorer + per-source charts (incl. body composition).
         let points = AppleHealthAggregator.metricPoints(daily)
             .map { MetricPoint(day: $0.day, key: $0.key, value: $0.value) }
         try await store.upsertMetricSeries(points, deviceId: deviceId)
 
-        // Workouts.
-        let workouts = result.workouts.map { w in
-            WorkoutRow(startTs: Int(w.start.timeIntervalSince1970),
-                       endTs: Int(w.end.timeIntervalSince1970),
-                       sport: w.activityType, source: WorkoutSource.appleHealthSource,
-                       durationS: w.durationS, energyKcal: w.energyKcal,
-                       avgHr: nil, maxHr: nil, strain: nil,
-                       distanceM: w.distanceM, zonesJSON: nil, notes: nil)
+        if !workouts.isEmpty {
+            try await store.upsertWorkouts(workouts, deviceId: deviceId)
         }
-        try await store.upsertWorkouts(workouts, deviceId: deviceId)
-
-        return result.summary
     }
 }

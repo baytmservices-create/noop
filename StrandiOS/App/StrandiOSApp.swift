@@ -103,6 +103,12 @@ struct StrandiOSApp: App {
                     await health.sync()
                     WidgetSnapshot.publish(from: model)
                 }
+                // Inbound twin of #155: fold the user's Siri-Shortcut-written
+                // Documents/noop_import.txt into Apple Health on foreground. Gated inside
+                // importIfEnabled on the opt-in default (OFF) — a no-op until the user turns on
+                // Shortcuts Import. Sideloaded installs can't read HealthKit directly, so this file
+                // path is how Apple Watch / Health data reaches NOOP without the entitlement.
+                Task { await ShortcutHealthImport.importIfEnabled(repo: model.repo) }
             } else if phase == .background {
                 // #155: refresh the Documents/noop_sync.txt drop file the user's Siri Shortcut logs
                 // into Apple Health. Gated inside writeIfEnabled on the opt-in default (OFF) — a
