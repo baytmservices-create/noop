@@ -9,11 +9,15 @@ import StrandDesign
 /// produces that file from Apple Health. Default OFF.
 struct ShortcutImportSettingsView: View {
     @AppStorage(ShortcutHealthImport.enabledKey) private var enabled = false
+    @AppStorage(ShortcutHealthImport.shortcutNameKey) private var shortcutName = ShortcutHealthImport.defaultShortcutName
 
     var body: some View {
         ScreenScaffold(title: "Shortcuts Import",
                        subtitle: "Apple Health into NOOP without HealthKit — for sideloaded installs.") {
-            importCard
+            VStack(alignment: .leading, spacing: 16) {
+                importCard
+                syncCard
+            }
         }
     }
 
@@ -39,6 +43,48 @@ struct ShortcutImportSettingsView: View {
                     .font(StrandFont.caption)
                     .foregroundStyle(StrandPalette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
+                Text("For hands-off freshness, set a Personal Automation (Shortcuts app → Automation) to run that Shortcut “When NOOP is Opened” and on a schedule, with Run Immediately on.")
+                    .font(StrandFont.caption)
+                    .foregroundStyle(StrandPalette.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// The deterministic "make it current now" affordance: runs the user's sync Shortcut via
+    /// x-callback-url so it reads Apple Health, writes the drop file, and hands control back to NOOP,
+    /// which imports on return (StrandiOSApp.onOpenURL). iOS briefly foregrounds the Shortcuts app.
+    private var syncCard: some View {
+        StrandCard(padding: 20) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .foregroundStyle(StrandPalette.accent)
+                        .accessibilityHidden(true)
+                    Text("Sync now")
+                        .font(StrandFont.headline)
+                        .foregroundStyle(StrandPalette.textPrimary)
+                }
+                Text("Runs your Apple Health Shortcut and returns to NOOP with the latest data. iOS briefly shows the Shortcuts app while it reads Health.")
+                    .font(StrandFont.caption)
+                    .foregroundStyle(StrandPalette.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Text("Shortcut name")
+                        .font(StrandFont.subhead)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                    TextField(ShortcutHealthImport.defaultShortcutName, text: $shortcutName)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                }
+                Button {
+                    ShortcutHealthImport.runSyncShortcut()
+                } label: {
+                    Label("Sync Apple Health", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(StrandPalette.accent)
+                .disabled(!enabled)
             }
         }
     }

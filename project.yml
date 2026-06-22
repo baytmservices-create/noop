@@ -182,6 +182,13 @@ targets:
         # hard-coded in Swift; stays in sync with the application-groups entitlement (both $(APP_GROUP_ID)).
         AppGroupIdentifier: "$(APP_GROUP_ID)"
         LSApplicationCategoryType: public.app-category.healthcare-fitness
+        # Custom URL scheme for the Apple-Health Shortcut x-callback return: the sync Shortcut's last
+        # action opens noop://health-imported, which onOpenURL (StrandiOSApp) turns into a Health import.
+        # The handler whitelists only the health-imported / health-error hosts.
+        CFBundleURLTypes:
+          - CFBundleURLName: app.noop.health-callback
+            CFBundleURLSchemes:
+              - noop
         UILaunchScreen: {}
         # Alternate app icons (v3 "Titanium & Gold"). The primary icon stays the asset-catalog
         # AppIcon (machined titanium); the alternate "AppIcon-Navy" (blued titanium) is declared

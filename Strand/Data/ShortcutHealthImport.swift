@@ -31,6 +31,15 @@ enum ShortcutHealthImport {
     /// Current file schema tag. The grammar can evolve; an unknown leading tag is ignored, not mis-parsed.
     static let formatVersion = "noop-import v1"
 
+    /// Name of the user's Apple-Health sync Shortcut, launched by the "Sync now" affordance. Editable
+    /// in settings so a renamed Shortcut still works; defaults to the name the wiki ships.
+    static let shortcutNameKey = "noop.shortcutImport.shortcutName"
+    static let defaultShortcutName = "NOOP Health Sync"
+    /// The x-callback hosts the sync Shortcut opens when it finishes. NOOP's onOpenURL handler matches
+    /// ONLY these and turns success into an import — never re-launching the Shortcut (would ping-pong).
+    static let callbackSuccessHost = "health-imported"
+    static let callbackErrorHost = "health-error"
+
     enum Outcome: Equatable {
         case imported(days: Int, workouts: Int)
         case nothingToImport
@@ -47,15 +56,33 @@ enum ShortcutHealthImport {
 
     /// Foreground hook. No-op until the user opts in. Reads `Documents/noop_import.txt`, persists it
     /// under `"apple-health"`, consumes the file, and refreshes the UI.
+    /// Reentrancy guard. The x-callback return fires BOTH onOpenURL and scenePhase `.active`, and
+    /// pull-to-refresh can overlap too. `@MainActor` makes this flag's check-and-set non-interleaving up
+    /// to the first `await`, so overlapping triggers collapse to a single import instead of racing.
+    @MainActor private static var isImporting = false
+
     @MainActor
     @discardableResult
     static func importIfEnabled(repo: Repository) async -> Outcome {
         guard UserDefaults.standard.bool(forKey: enabledKey) else { return .nothingToImport }
+        guard !isImporting else { return .nothingToImport }
+        isImporting = true
+        defer { isImporting = false }
+
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return .failure("No Documents directory.")
         }
         let url = docs.appendingPathComponent(fileName)
-        guard let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else {
+
+        // Atomically CLAIM the drop file before parsing: re-poll for it (tolerating a "When NOOP is
+        // Opened" automation that's still writing), then MOVE it aside to a private path. The move both
+        // (a) tolerates that open-automation race and (b) guarantees we never delete a FRESHER file the
+        // Shortcut writes while we're persisting — that new noop_import.txt stays at the original path
+        // for the next import instead of being clobbered by our delete.
+        guard let claimed = await claimDropFile(at: url, docs: docs) else { return .nothingToImport }
+        defer { try? FileManager.default.removeItem(at: claimed) }   // consume only the claimed copy
+
+        guard let text = try? String(contentsOf: claimed, encoding: .utf8), !text.isEmpty else {
             return .nothingToImport
         }
         guard let store = await repo.storeHandle() else {
@@ -63,24 +90,62 @@ enum ShortcutHealthImport {
         }
 
         let parsed = parse(text)
-        guard !parsed.daily.isEmpty || !parsed.workouts.isEmpty else {
-            // Nothing usable (stray or empty file) — still consume it so it doesn't linger.
-            try? FileManager.default.removeItem(at: url)
-            return .nothingToImport
-        }
+        guard !parsed.daily.isEmpty || !parsed.workouts.isEmpty else { return .nothingToImport }
 
         do {
             try await AppleHealthImport.persist(daily: parsed.daily, workouts: parsed.workouts,
                                                 into: store, deviceId: Repository.appleHealthSource)
-            // Consume the file so the same rows aren't re-applied on every foreground (the upserts are
-            // idempotent, but deleting avoids redundant writes and a stale file overwriting fresh data).
-            // The Shortcut rewrites it on its own schedule.
-            try? FileManager.default.removeItem(at: url)
             await repo.refresh()
             return .imported(days: parsed.daily.count, workouts: parsed.workouts.count)
         } catch {
             return .failure("Shortcut import failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Re-poll for the drop file (tolerating a concurrent Shortcut write), then atomically move it to a
+    /// private path and return that URL — claiming it so a fresher write isn't lost and overlapping
+    /// callers don't double-process. Up to `attempts` tries ~500 ms apart; nil if no file appears. When
+    /// a file is already present the first pass claims it immediately, so the common case never waits.
+    @MainActor
+    private static func claimDropFile(at url: URL, docs: URL, attempts: Int = 3) async -> URL? {
+        let fm = FileManager.default
+        let claimed = docs.appendingPathComponent("noop_import.processing.txt")
+        for i in 0..<attempts {
+            if fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: claimed)                 // clear any stale claim from a prior crash
+                return (try? fm.moveItem(at: url, to: claimed)) != nil ? claimed : nil
+            }
+            if i < attempts - 1 { try? await Task.sleep(nanoseconds: 500_000_000) }
+        }
+        return nil
+    }
+
+    // MARK: - On-demand sync (deterministic "make it current now")
+
+    /// Launch the user's Apple-Health sync Shortcut and ask it to hand control back to NOOP when done.
+    /// The Shortcut (installed once from the wiki) reads Apple Health, writes `noop_import.txt`, and its
+    /// final action opens the x-success URL — which NOOP's onOpenURL handler turns into an import (see
+    /// `callbackSuccessHost`). This is the one-tap "make it current now" path. iOS forces a brief
+    /// Shortcuts-app foreground for the read; there is no entitlement-free way around that. Degrades
+    /// gracefully: if the callback is ever dropped, the next foreground's scenePhase import still folds
+    /// in whatever the Shortcut wrote.
+    @MainActor
+    static func runSyncShortcut() {
+        let name = (UserDefaults.standard.string(forKey: shortcutNameKey) ?? defaultShortcutName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        // Assemble via URLComponents so the name and callback values are correctly percent-encoded
+        // (robust if the Shortcut name or a callback host ever contains reserved characters).
+        var c = URLComponents()
+        c.scheme = "shortcuts"
+        c.host = "x-callback-url"
+        c.path = "/run-shortcut"
+        c.queryItems = [
+            URLQueryItem(name: "name", value: name),
+            URLQueryItem(name: "x-success", value: "noop://\(callbackSuccessHost)"),
+            URLQueryItem(name: "x-error", value: "noop://\(callbackErrorHost)"),
+        ]
+        if let url = c.url { PlatformOpen.url(url) }
     }
 
     // MARK: - Pure parsing (unit-testable; no FileManager, no store)
@@ -145,8 +210,10 @@ enum ShortcutHealthImport {
             case "basal_kcal":   basalKcal = v
             case "vo2max":       vo2max = v
             case "weight_kg":    weightKg = v
+            case "weight_lb":    weightKg = v * 0.45359237   // Health may store mass in lb; NOOP stores kg
             case "body_fat":     bodyFatPct = v <= 1.0 ? v * 100 : v
             case "lean_mass_kg": leanMassKg = v
+            case "lean_mass_lb": leanMassKg = v * 0.45359237
             case "bmi":          bmi = v
             case "asleep_min":   asleepMin = v
             case "deep_min":     deepMin = v
@@ -159,13 +226,19 @@ enum ShortcutHealthImport {
         }
 
         func build(day: String) -> AppleDailyAggregate {
-            AppleDailyAggregate(
+            // If the Shortcut emitted sleep STAGES but no explicit asleep_min, derive the total so the
+            // Sleep chart isn't blank: time asleep = deep + REM + core (awake / in-bed excluded).
+            let asleep = asleepMin ?? {
+                let stages = [deepMin, remMin, coreMin].compactMap { $0 }
+                return stages.isEmpty ? nil : stages.reduce(0, +)
+            }()
+            return AppleDailyAggregate(
                 day: day,
                 restingHr: restingHr, hrvSDNN: hrvSDNN, spo2Pct: spo2Pct, respRate: respRate,
                 avgHr: avgHr, maxHr: maxHr, walkingHr: walkingHr,
                 steps: steps, activeKcal: activeKcal, basalKcal: basalKcal, vo2max: vo2max,
                 weightKg: weightKg, bodyFatPct: bodyFatPct, leanMassKg: leanMassKg, bmi: bmi,
-                asleepMin: asleepMin, deepMin: deepMin, remMin: remMin, coreMin: coreMin,
+                asleepMin: asleep, deepMin: deepMin, remMin: remMin, coreMin: coreMin,
                 awakeMin: awakeMin, inBedMin: inBedMin)
         }
     }

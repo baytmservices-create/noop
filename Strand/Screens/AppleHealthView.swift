@@ -172,7 +172,13 @@ struct AppleHealthView: View {
 
     var body: some View {
         ScreenScaffold(title: "Apple Health", subtitle: spanSubtitle.map { "\($0)" },
-                       onRefresh: { await repo.refresh() }) {
+                       // Pull-to-refresh first folds in any Shortcut-dropped noop_import.txt (a no-op
+                       // unless Shortcuts Import is on and a file is waiting), then refreshes — so the
+                       // gesture deterministically surfaces freshly-synced Apple Health data.
+                       onRefresh: {
+                           await ShortcutHealthImport.importIfEnabled(repo: repo)
+                           await repo.refresh()
+                       }) {
             if loaded && !hasAnyData {
                 #if os(iOS)
                 // No data yet, but iOS can grant live access right here — keep the Enable card above

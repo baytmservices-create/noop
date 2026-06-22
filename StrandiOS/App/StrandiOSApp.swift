@@ -83,6 +83,22 @@ struct StrandiOSApp: App {
                         connected: isConnected
                     )
                 }
+                // x-callback return from the Apple-Health sync Shortcut (ShortcutHealthImport.runSyncShortcut).
+                // The Shortcut wrote noop_import.txt and opened noop://health-imported; fold it in now so
+                // the data is on screen the instant control returns. STRICTLY whitelist the two callback
+                // hosts and ONLY import — never re-launch the Shortcut here, or success would ping-pong.
+                // noop:// is a public scheme, so anything outside these hosts is ignored.
+                .onOpenURL { url in
+                    guard url.scheme == "noop" else { return }
+                    switch url.host {
+                    case ShortcutHealthImport.callbackSuccessHost:
+                        Task { await ShortcutHealthImport.importIfEnabled(repo: model.repo) }
+                    case ShortcutHealthImport.callbackErrorHost:
+                        break   // the Shortcut reported an error; scenePhase import still retries later
+                    default:
+                        break
+                    }
+                }
         }
         // HealthKit authorization is intentionally NOT requested on launch. The system permission
         // dialog without prior in-app rationale violates Apple HIG / App Review guidance — the user

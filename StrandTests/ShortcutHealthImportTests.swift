@@ -53,6 +53,38 @@ final class ShortcutHealthImportTests: XCTestCase {
         XCTAssertEqual(agg(pct, "2026-06-20")?.bodyFatPct, 18.4, accuracy: 0.001)
     }
 
+    func testConvertsPoundsToKilograms() {
+        let p = ShortcutHealthImport.parse("2026-06-20,weight_lb,170\n2026-06-20,lean_mass_lb,130")
+        XCTAssertEqual(agg(p, "2026-06-20")?.weightKg ?? 0, 77.1107, accuracy: 0.01)
+        XCTAssertEqual(agg(p, "2026-06-20")?.leanMassKg ?? 0, 58.9670, accuracy: 0.01)
+
+        // kg lines stay as-is.
+        let k = ShortcutHealthImport.parse("2026-06-20,weight_kg,78.2")
+        XCTAssertEqual(agg(k, "2026-06-20")?.weightKg, 78.2)
+    }
+
+    func testDerivesAsleepFromStagesWhenAbsentButExplicitWins() {
+        // No asleep_min line → derive deep + rem + core.
+        let derived = ShortcutHealthImport.parse("""
+        2026-06-20,deep_min,80
+        2026-06-20,rem_min,90
+        2026-06-20,core_min,200
+        """)
+        XCTAssertEqual(agg(derived, "2026-06-20")?.asleepMin, 370)
+
+        // Explicit asleep_min is authoritative, not overwritten by the derivation.
+        let explicit = ShortcutHealthImport.parse("""
+        2026-06-20,asleep_min,400
+        2026-06-20,deep_min,80
+        2026-06-20,rem_min,90
+        2026-06-20,core_min,200
+        """)
+        XCTAssertEqual(agg(explicit, "2026-06-20")?.asleepMin, 400)
+
+        // No sleep data at all → nil (not 0).
+        XCTAssertNil(agg(ShortcutHealthImport.parse("2026-06-20,steps,100"), "2026-06-20")?.asleepMin)
+    }
+
     func testIgnoresUnknownKeysBlankAndMalformedLines() throws {
         let file = """
 
